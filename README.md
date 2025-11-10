@@ -1,7 +1,7 @@
 #  Store Consolidation API
 
 FastAPI-based service to **build or incrementally update** the `store_consolidated_data` table in PostgreSQL.  
-This API replicates your original Colab data pipeline — now production-ready, scalable, and automatable.
+
 
 ---
 
