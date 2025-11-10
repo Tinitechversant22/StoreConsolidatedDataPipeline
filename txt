@@ -1,0 +1,913 @@
+"""
+FastAPI single-endpoint service to build or incrementally update
+store_consolidated_data in Postgres from source tables.
+
+Usage:
+1. Create a .env file (see .env.example below) with DB creds and REGION.
+2. pip install -r requirements.txt
+3. uvicorn store_pipeline_api:app --reload --port 8000
+4. POST to /api/consolidate-store-data to trigger pipeline.
+
+Notes / design choices:
+- Single endpoint: POST /api/consolidate-store-data
+- If 'store_consolidated_data' does not exist -> full rebuild (replace)
+- If exists -> incremental update: only process transactions with invoice_date > max(invoice_date)
+- CHANNEL filter applied: only include LOWER(channel) IN ('all','encirclewebsite','tanishq')
+- region column inserted as the first column using REGION from .env
+- No deduplication step (per user request)
+- Uses chunked reads for heavy joins where sensible
+"""
+
+from fastapi import FastAPI, HTTPException
+#from pydantic import BaseSettings
+from pydantic_settings import BaseSettings
+
+from typing import Optional, List
+import os
+import logging
+import sqlalchemy
+from sqlalchemy import text
+import pandas as pd
+
+class Settings(BaseSettings):
+    DATABASE_USER: str
+    DATABASE_PASSWORD: str
+    DATABASE_HOST: str
+    DATABASE_PORT: int = 5432
+    DATABASE_NAME: str
+    REGION: str = "UAE"
+
+    @property
+    def database_url(self):
+        return (
+            f"postgresql://{self.DATABASE_USER}:{self.DATABASE_PASSWORD}@"
+            f"{self.DATABASE_HOST}:{self.DATABASE_PORT}/{self.DATABASE_NAME}"
+        )
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+DATABASE_URL = settings.database_url   
+
+
+engine = sqlalchemy.create_engine(DATABASE_URL)
+# settings = Settings()
+
+# DATABASE_URL = (
+#     f"postgresql://{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD}@"
+#     f"{settings.POSTGRES_HOST}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}"
+# )
+
+# -------------------------
+# Logging
+# -------------------------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("store_pipeline_api")
+
+# -------------------------
+# Engine
+# -------------------------
+engine = sqlalchemy.create_engine(DATABASE_URL)
+
+# Channels filter (lowercased)
+CHANNEL_WHITELIST = ("all", "encirclewebsite", "tanishq")
+
+# -------------------------
+# Helper DB functions
+# -------------------------
+
+def table_exists(conn: sqlalchemy.engine.Engine, table_name: str) -> bool:
+    with conn.connect() as c:
+        res = c.execute(text("SELECT to_regclass(:t)"), {"t": f"public.{table_name}"}).scalar()
+        return res is not None
+
+
+def get_latest_invoice_date(conn: sqlalchemy.engine.Engine, table_name: str) -> Optional[pd.Timestamp]:
+    with conn.connect() as c:
+        q = text(f"SELECT MAX(invoice_date) FROM public.\"{table_name}\";")
+        val = c.execute(q).scalar()
+        if val is None:
+            return None
+        return pd.to_datetime(val)
+
+# -------------------------
+# SQL snippets (with channel filter)
+# -------------------------
+# BASE_TRANSACTIONS_WHERE = (
+#     " WHERE LOWER(channel) IN ('all','encirclewebsite','tanishq') "
+# )
+BASE_TRANSACTIONS_FILTER = " AND LOWER(channel) IN ('all','encirclewebsite','tanishq') "
+
+# For queries that need date ranges we will append invoice_date conditions dynamically.
+
+# -------------------------
+# Individual data extraction functions
+# -------------------------
+
+def load_transactions(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None, chunksize: int=100000) -> pd.DataFrame:
+    """Loads transactions data restricted to channel whitelist and optional date range."""
+    date_cond = ""
+    params = {}
+    if start_date and end_date:
+        date_cond = " AND invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        date_cond = " AND invoice_date > :start "
+        params = {"start": start_date}
+
+    # sql = f"SELECT * FROM public.\"transactionsdata\" WHERE 1=1 {BASE_TRANSACTIONS_WHERE} {date_cond} ORDER BY invoice_date;"
+    sql = f"SELECT * FROM public.\"transactionsdata\" WHERE 1=1 {BASE_TRANSACTIONS_FILTER} {date_cond} ORDER BY invoice_date;"
+
+    # Use pandas read_sql in chunks for large tables
+    frames = []
+    with conn.connect() as c:
+        for chunk in pd.read_sql(text(sql), c, params=params, chunksize=chunksize):
+            frames.append(chunk)
+    if frames:
+        df = pd.concat(frames, ignore_index=True)
+    else:
+        df = pd.DataFrame()
+    return df
+
+
+def load_memberdata(conn: sqlalchemy.engine.Engine) -> pd.DataFrame:
+    sql = "SELECT * FROM public.\"memberdata\";"
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c)
+    return df
+
+# -------------------------
+# Transformation helpers (adapted from user's Colab logic)
+# -------------------------
+
+def create_daily_store_summary(transactions: pd.DataFrame) -> pd.DataFrame:
+    if transactions.empty:
+        return pd.DataFrame(columns=["storecode","invoice_date","TotalMembersPurchased","TotalSales"])
+    transactions['invoice_date'] = pd.to_datetime(transactions['invoice_date'], errors='coerce')
+    # Filter out rows with eligible_amount null/0
+    df = transactions[transactions['eligible_amount'].fillna(0) != 0].copy()
+    grouped = df.groupby(['invoice_date','storecode']).agg(
+        total_customers_purchased = ('cardno', 'nunique'),
+        total_sales = ('eligible_amount', 'sum')
+    ).reset_index()
+    grouped.rename(columns={
+        'invoice_date':'invoice_date',
+        'storecode':'storecode',
+        'total_customers_purchased':'TotalMembersPurchased',
+        'total_sales':'TotalSales'
+    }, inplace=True)
+    return grouped
+
+
+def create_new_customers(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None) -> pd.DataFrame:
+    # SQL from colab adjusted for channel filter and date range
+    date_clause = ""
+    params = {}
+    if start_date and end_date:
+        date_clause = " AND invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        date_clause = " AND invoice_date > :start "
+        params = {"start": start_date}
+
+    sql = f"""
+    SELECT
+        t.storecode,
+        t.invoice_date::date AS invoice_date,
+        COUNT(DISTINCT t.cardno) AS new_customercount
+    FROM (
+        SELECT
+            storecode,
+            cardno,
+            MIN(invoice_date) AS first_transaction_date
+        FROM public."transactionsdata"
+        WHERE 1=1 {BASE_TRANSACTIONS_WHERE} {date_clause}
+        GROUP BY storecode, cardno
+    ) first_txns
+    JOIN public."transactionsdata" t
+        ON t.cardno = first_txns.cardno
+        AND t.storecode = first_txns.storecode
+        AND t.invoice_date = first_txns.first_transaction_date
+    WHERE 1=1 {date_clause}
+    GROUP BY t.storecode, t.invoice_date
+    ORDER BY t.storecode, t.invoice_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c, params=params)
+    return df
+
+
+def create_repeat_customers(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None) -> pd.DataFrame:
+    date_clause = ""
+    params = {}
+    if start_date and end_date:
+        date_clause = " AND invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        date_clause = " AND invoice_date > :start "
+        params = {"start": start_date}
+
+    sql = f"""
+    SELECT
+        t.storecode,
+        t.invoice_date::date AS invoice_date,
+        COUNT(DISTINCT t.cardno) AS repeat_customercount
+    FROM public."transactionsdata" t
+    JOIN (
+        SELECT
+            storecode,
+            cardno,
+            MIN(invoice_date) AS first_transaction_date
+        FROM public."transactionsdata"
+        WHERE 1=1 {BASE_TRANSACTIONS_WHERE} {date_clause}
+        GROUP BY storecode, cardno
+    ) first_txns
+      ON t.cardno = first_txns.cardno
+      AND t.storecode = first_txns.storecode
+    WHERE 1=1 {date_clause}
+      AND t.invoice_date > first_txns.first_transaction_date
+    GROUP BY t.storecode, t.invoice_date
+    ORDER BY t.storecode, t.invoice_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c, params=params)
+    return df
+
+
+def create_total_transactions(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None) -> pd.DataFrame:
+    date_clause = ""
+    params = {}
+    if start_date and end_date:
+        date_clause = " AND invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        date_clause = " AND invoice_date > :start "
+        params = {"start": start_date}
+
+    sql = f"""
+    SELECT
+        storecode,
+        invoice_date::date as invoice_date,
+        COUNT(DISTINCT invoice_no) AS total_transactions
+    FROM public."transactionsdata"
+    WHERE 1=1 {BASE_TRANSACTIONS_WHERE} {date_clause}
+    GROUP BY storecode, invoice_date::date
+    ORDER BY storecode, invoice_date::date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c, params=params)
+    return df
+
+
+def create_top_product(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None) -> pd.DataFrame:
+    date_clause = ""
+    params = {}
+    if start_date and end_date:
+        date_clause = " AND invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        date_clause = " AND invoice_date > :start "
+        params = {"start": start_date}
+
+    sql = f"""
+    WITH product_sales AS (
+        SELECT
+            storecode,
+            invoice_date::date AS invoice_date,
+            category AS product,
+            SUM(eligible_amount) AS total_revenue
+        FROM public."transactionsdata"
+        WHERE 1=1 {BASE_TRANSACTIONS_WHERE} {date_clause}
+        GROUP BY storecode, invoice_date::date, category
+    )
+    SELECT DISTINCT ON (storecode, invoice_date)
+        storecode,
+        invoice_date,
+        product AS topproduct,
+        total_revenue AS topproductrevenue
+    FROM product_sales
+    ORDER BY storecode, invoice_date, total_revenue DESC;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c, params=params)
+    return df
+
+
+def create_enrolled_customers(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None) -> pd.DataFrame:
+    date_clause = ""
+    params = {}
+    if start_date and end_date:
+        date_clause = " AND enrollmentdate::date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        date_clause = " AND enrollmentdate::date > :start "
+        params = {"start": start_date}
+
+    sql = f"""
+    SELECT
+        enrollmentstorecode AS storecode,
+        enrollmentdate::date AS invoice_date,
+        COUNT(DISTINCT card_no) AS enrolled_customercount
+    FROM public."memberdata"
+    WHERE 1=1 {date_clause}
+    GROUP BY enrollmentstorecode, enrollmentdate::date
+    ORDER BY enrollmentstorecode, enrollmentdate::date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c, params=params)
+    return df
+
+# Birthday and anniversary analytics rely on chunked processing to avoid memory blowup
+
+def create_birthday_metrics(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None, chunksize: int=100000):
+    sql = f"""
+    SELECT
+        t.cardno,
+        t.invoice_date,
+        t.storecode,
+        t.shopping_amount,
+        t.eligible_amount,
+        m.dob
+    FROM public."transactionsdata" t
+    LEFT JOIN public."memberdata" m
+        ON t.cardno = m.card_no
+    WHERE 1=1 {BASE_TRANSACTIONS_WHERE}
+    """
+    # add date filters
+    if start_date and end_date:
+        sql += " AND t.invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        sql += " AND t.invoice_date > :start "
+        params = {"start": start_date}
+    else:
+        params = {}
+
+    results = []
+    with conn.connect() as c:
+        for chunk in pd.read_sql(text(sql), c, params=params, chunksize=chunksize):
+            chunk['invoice_date'] = pd.to_datetime(chunk['invoice_date'])
+            chunk['dob'] = pd.to_datetime(chunk['dob'], errors='coerce')
+            chunk['birth_month'] = chunk['dob'].dt.month
+            chunk['birth_day'] = chunk['dob'].dt.day
+
+            def safe_birthday(row):
+                if pd.isnull(row['birth_month']) or pd.isnull(row['birth_day']):
+                    return pd.NaT
+                try:
+                    return pd.Timestamp(year=row['invoice_date'].year, month=int(row['birth_month']), day=int(row['birth_day']))
+                except ValueError:
+                    if int(row['birth_month']) == 2 and int(row['birth_day']) == 29:
+                        return pd.Timestamp(year=row['invoice_date'].year, month=2, day=28)
+                    return pd.NaT
+
+            chunk['birthday_this_year'] = chunk.apply(safe_birthday, axis=1)
+            chunk['days_diff'] = (chunk['invoice_date'] - chunk['birthday_this_year']).dt.days
+            birthday_shoppers = chunk[chunk['days_diff'].between(-7,7)]
+            birthday_shoppers = birthday_shoppers[birthday_shoppers['eligible_amount'] != 0]
+
+            temp = (
+                birthday_shoppers.groupby(['storecode', birthday_shoppers['invoice_date'].dt.date])
+                .agg(birthday_customer_count=('cardno','nunique'), birthday_customer_sales=('eligible_amount','sum'))
+                .reset_index()
+            )
+            temp.rename(columns={'invoice_date':'invoice_date','index':'unused'}, inplace=True)
+            # ensure invoice_date is datetime
+            temp['invoice_date'] = pd.to_datetime(temp['invoice_date'])
+            results.append(temp)
+
+    if results:
+        df = pd.concat(results, ignore_index=True)
+        df = df.groupby(['storecode','invoice_date'], as_index=False).agg({
+            'birthday_customer_count':'sum', 'birthday_customer_sales':'sum'
+        }).sort_values(['storecode','invoice_date'])
+    else:
+        df = pd.DataFrame(columns=['storecode','invoice_date','birthday_customer_count','birthday_customer_sales'])
+    return df
+
+
+def create_anniversary_metrics(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None, chunksize: int=100000):
+    sql = f"""
+    SELECT
+        t.cardno,
+        t.invoice_date,
+        t.storecode,
+        t.shopping_amount,
+        t.eligible_amount,
+        m.anniversary
+    FROM public."transactionsdata" t
+    LEFT JOIN public."memberdata" m
+        ON t.cardno = m.card_no
+    WHERE 1=1 {BASE_TRANSACTIONS_WHERE}
+    """
+    if start_date and end_date:
+        sql += " AND t.invoice_date BETWEEN :start AND :end "
+        params = {"start": start_date, "end": end_date}
+    elif start_date:
+        sql += " AND t.invoice_date > :start "
+        params = {"start": start_date}
+    else:
+        params = {}
+
+    results = []
+    with conn.connect() as c:
+        for chunk in pd.read_sql(text(sql), c, params=params, chunksize=chunksize):
+            chunk['invoice_date'] = pd.to_datetime(chunk['invoice_date'])
+            chunk['anniversary'] = pd.to_datetime(chunk['anniversary'], errors='coerce')
+            chunk['anniv_month'] = chunk['anniversary'].dt.month
+            chunk['anniv_day'] = chunk['anniversary'].dt.day
+
+            def safe_anniv(row):
+                if pd.isnull(row['anniv_month']) or pd.isnull(row['anniv_day']):
+                    return pd.NaT
+                try:
+                    return pd.Timestamp(year=row['invoice_date'].year, month=int(row['anniv_month']), day=int(row['anniv_day']))
+                except ValueError:
+                    if int(row['anniv_month']) == 2 and int(row['anniv_day']) == 29:
+                        return pd.Timestamp(year=row['invoice_date'].year, month=2, day=28)
+                    return pd.NaT
+
+            chunk['anniversary_this_year'] = chunk.apply(safe_anniv, axis=1)
+            chunk['days_diff_anniv'] = (chunk['invoice_date'] - chunk['anniversary_this_year']).dt.days
+            chunk['is_anniversary_purchase'] = chunk['days_diff_anniv'].between(-7,7)
+            anniv_shoppers = chunk[(chunk['is_anniversary_purchase']) & (chunk['eligible_amount'] != 0)]
+
+            temp = (
+                anniv_shoppers.groupby(['storecode', anniv_shoppers['invoice_date'].dt.date])
+                .agg(anniversary_customer_count=('cardno','nunique'), anniversary_customer_sales=('eligible_amount','sum'))
+                .reset_index()
+            )
+            temp['invoice_date'] = pd.to_datetime(temp['invoice_date'])
+            results.append(temp)
+
+    if results:
+        df = pd.concat(results, ignore_index=True)
+        df = df.groupby(['storecode','invoice_date'], as_index=False).agg({
+            'anniversary_customer_count':'sum', 'anniversary_customer_sales':'sum'
+        }).sort_values(['storecode','invoice_date'])
+    else:
+        df = pd.DataFrame(columns=['storecode','invoice_date','anniversary_customer_count','anniversary_customer_sales'])
+    return df
+
+
+def create_active_customers(conn: sqlalchemy.engine.Engine) -> pd.DataFrame:
+    sql = f"""
+    WITH calendar AS (
+        SELECT generate_series(
+            DATE '2021-04-01',
+            (SELECT MAX(invoice_date::date) FROM transactionsdata),
+            INTERVAL '1 day'
+        )::date AS cal_date
+    ),
+    active_customers AS (
+        SELECT DISTINCT t.storecode, m.card_no, t.invoice_date::date AS txn_date
+        FROM memberdata m
+        JOIN transactionsdata t
+            ON m.card_no = t.cardno
+        WHERE t.eligible_amount <> 0
+          AND t.invoice_date::date >= m.enrollmentdate::date
+    )
+
+    SELECT
+        a.storecode,
+        c.cal_date AS invoice_date,
+        COUNT(DISTINCT a.card_no) AS active_customer_count
+    FROM calendar c
+    CROSS JOIN (SELECT DISTINCT storecode FROM transactionsdata) s
+    LEFT JOIN active_customers a
+        ON a.txn_date = c.cal_date
+        AND a.storecode = s.storecode
+    GROUP BY a.storecode, c.cal_date
+    ORDER BY a.storecode, c.cal_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c)
+    return df
+
+
+def create_dormant_customers(conn: sqlalchemy.engine.Engine) -> pd.DataFrame:
+    sql = f"""
+    WITH calendar AS (
+        SELECT generate_series(
+            DATE '2021-04-01',
+            (SELECT MAX(invoice_date::date) FROM transactionsdata),
+            INTERVAL '1 day'
+        )::date AS cal_date
+    ),
+    last_txn AS (
+        SELECT
+            storecode,
+            cardno,
+            MAX(invoice_date::date) AS last_txn_date
+        FROM transactionsdata
+        WHERE eligible_amount <> 0
+        GROUP BY storecode, cardno
+    ),
+    eligible_members AS (
+        SELECT
+            l.storecode,
+            m.card_no,
+            m.pointbalance,
+            l.last_txn_date
+        FROM memberdata m
+        LEFT JOIN last_txn l
+            ON m.card_no = l.cardno
+    )
+    SELECT
+        cal.cal_date,
+        em.storecode,
+        COUNT(*) AS dormant_customer_count
+    FROM calendar cal
+    CROSS JOIN (SELECT DISTINCT storecode FROM transactionsdata) s
+    LEFT JOIN eligible_members em
+        ON em.storecode = s.storecode
+        AND em.last_txn_date IS NOT NULL
+        AND em.last_txn_date < (cal.cal_date - INTERVAL '6 months')
+    GROUP BY cal.cal_date, em.storecode
+    ORDER BY em.storecode, cal.cal_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c)
+    return df
+
+
+def create_low_point_customers(conn: sqlalchemy.engine.Engine) -> pd.DataFrame:
+    sql = f"""
+    WITH calendar AS (
+        SELECT generate_series(
+            DATE '2021-04-01',
+            (SELECT MAX(invoice_date::date) FROM transactionsdata),
+            INTERVAL '1 day'
+        )::date AS cal_date
+    ),
+    stores AS (
+        SELECT DISTINCT storecode FROM transactionsdata
+    )
+
+    SELECT
+        cal.cal_date,
+        s.storecode,
+        COUNT(*) AS low_point_balance_customers
+    FROM calendar cal
+    CROSS JOIN stores s
+    JOIN memberdata m
+        ON m.enrollmentstorecode = s.storecode
+        AND m.pointbalance < 50
+        AND m.enrollmentdate::date <= cal.cal_date
+    GROUP BY cal.cal_date, s.storecode
+    ORDER BY s.storecode, cal.cal_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c)
+    return df
+
+
+def create_diamond_customers(conn: sqlalchemy.engine.Engine) -> pd.DataFrame:
+    sql = f"""
+    WITH calendar AS (
+        SELECT generate_series(
+            DATE '2021-04-01',
+            (SELECT MAX(invoice_date::date) FROM transactionsdata),
+            INTERVAL '1 day'
+        )::date AS txn_date
+    ),
+    stores AS (
+        SELECT DISTINCT storecode FROM transactionsdata
+    ),
+    diamond_txns AS (
+        SELECT
+            cardno,
+            invoice_date::date AS txn_date,
+            storecode
+        FROM
+            transactionsdata
+        WHERE
+            eligible_amount <> 0
+            AND category IN ('C3- 18K POLKI Plus diamonds', 'C4 - Ultra-Low diamond')
+    ),
+    daily_diamond_enthusiasts AS (
+        SELECT
+            txn_date,
+            storecode,
+            COUNT(DISTINCT cardno) AS diamond_enthusiast_count
+        FROM
+            diamond_txns
+        GROUP BY
+            txn_date, storecode
+    )
+    SELECT
+        c.txn_date as invoice_date,
+        s.storecode,
+        COALESCE(d.diamond_enthusiast_count, 0) AS diamond_enthusiast_count
+    FROM
+        calendar c
+    CROSS JOIN stores s
+    LEFT JOIN
+        daily_diamond_enthusiasts d
+        ON c.txn_date = d.txn_date
+        AND s.storecode = d.storecode
+    ORDER BY
+        s.storecode, c.txn_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c)
+    return df
+
+
+def create_cross_channel_customers(conn: sqlalchemy.engine.Engine) -> pd.DataFrame:
+    sql = f"""
+    WITH calendar AS (
+        SELECT generate_series(
+            DATE '2021-04-01',
+            (SELECT MAX(invoice_date::date) FROM transactionsdata),
+            INTERVAL '1 day'
+        )::date AS txn_date
+    ),
+    stores AS (
+        SELECT DISTINCT storecode FROM transactionsdata
+    ),
+    ta_first_txn AS (
+        SELECT
+            cardno,
+            storecode,
+            MIN(invoice_date::date) AS first_ta_date
+        FROM transactionsdata
+        WHERE LOWER(channel) = 'tanishq'
+        GROUP BY cardno, storecode
+    ),
+    prior_other_txn AS (
+        SELECT DISTINCT t.cardno, t.storecode
+        FROM transactionsdata t
+        JOIN ta_first_txn ta ON t.cardno = ta.cardno AND t.storecode = ta.storecode
+        WHERE LOWER(t.channel) <> 'tanishq'
+          AND t.invoice_date::date < ta.first_ta_date
+    ),
+    enrolled_before_ta AS (
+        SELECT DISTINCT m.card_no AS cardno, ta.storecode
+        FROM memberdata m
+        JOIN ta_first_txn ta ON m.card_no = ta.cardno
+        WHERE m.enrollmentdate::date < ta.first_ta_date
+    ),
+    cross_channel_buyers AS (
+        SELECT cardno, storecode, first_ta_date
+        FROM ta_first_txn
+        WHERE cardno IN (
+            SELECT cardno FROM prior_other_txn
+            UNION
+            SELECT cardno FROM enrolled_before_ta
+        )
+    )
+    SELECT
+        c.txn_date AS invoice_date,
+        s.storecode,
+        COUNT(cb.cardno) AS cross_channel_buyer_count
+    FROM
+        calendar c
+    CROSS JOIN stores s
+    LEFT JOIN cross_channel_buyers cb
+        ON cb.first_ta_date = c.txn_date
+        AND cb.storecode = s.storecode
+    GROUP BY
+        c.txn_date, s.storecode
+    ORDER BY
+        s.storecode, c.txn_date;
+    """
+    with conn.connect() as c:
+        df = pd.read_sql(text(sql), c)
+    return df
+
+# -------------------------
+# Consolidation orchestration
+# -------------------------
+
+def build_consolidated_dataframe(conn: sqlalchemy.engine.Engine, start_date: Optional[str]=None, end_date: Optional[str]=None) -> pd.DataFrame:
+    """Builds the consolidated dataframe either over full range or incremental range.
+    start_date: if provided, uses invoice_date > start_date for transactions. (incremental)
+    end_date: optional end bound.
+    """
+    logger.info("Loading transactions (may be chunked) ...")
+    transactions = load_transactions(conn, start_date=start_date, end_date=end_date)
+    logger.info(f"Transactions loaded: {len(transactions)} rows")
+
+    logger.info("Creating daily store summary...")
+    daily_store_summary = create_daily_store_summary(transactions)
+
+    logger.info("Creating new customers (SQL)...")
+    df_new_customers = create_new_customers(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating repeat customers (SQL)...")
+    df_repeat_customers = create_repeat_customers(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating total transactions (SQL)...")
+    df_total_transactions = create_total_transactions(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating top product (SQL)...")
+    df_top_product = create_top_product(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating enrolled customers (SQL)...")
+    df_enrolled_customers = create_enrolled_customers(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating birthday metrics (chunked)...")
+    df_birthday = create_birthday_metrics(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating anniversary metrics (chunked)...")
+    df_anniversary = create_anniversary_metrics(conn, start_date=start_date, end_date=end_date)
+
+    logger.info("Creating active customers (SQL)...")
+    df_active = create_active_customers(conn)
+
+    logger.info("Creating dormant customers (SQL)...")
+    df_dormant = create_dormant_customers(conn)
+
+    logger.info("Creating low point customers (SQL)...")
+    df_low_point = create_low_point_customers(conn)
+
+    logger.info("Creating diamond customers (SQL)...")
+    df_diamond = create_diamond_customers(conn)
+
+    logger.info("Creating cross-channel customers (SQL)...")
+    df_cross = create_cross_channel_customers(conn)
+
+    # Standardize + merge all
+    dfs = [
+        daily_store_summary,
+        df_new_customers,
+        df_repeat_customers,
+        df_total_transactions,
+        df_top_product,
+        df_enrolled_customers,
+        df_birthday,
+        df_anniversary,
+        df_active,
+        df_dormant,
+        df_low_point,
+        df_diamond,
+        df_cross
+    ]
+
+    # Standardize names
+    standardized = []
+    for df in dfs:
+        df = df.copy()
+        # normalize storecode
+        if 'StoreCode' in df.columns:
+            df.rename(columns={'StoreCode':'storecode'}, inplace=True)
+        if 'storecode' not in df.columns and 'storecode' not in df.columns:
+            df['storecode'] = 'ALL'
+        # normalize invoice_date variations
+        for col in ['invoice_date','txn_date','Date','cal_date']:
+            if col in df.columns and col != 'invoice_date':
+                df.rename(columns={col:'invoice_date'}, inplace=True)
+        if 'invoice_date' in df.columns:
+            df['invoice_date'] = pd.to_datetime(df['invoice_date'], errors='coerce')
+        standardized.append(df)
+
+    # Merge on storecode + invoice_date
+    from functools import reduce
+    if len(standardized) == 0:
+        return pd.DataFrame()
+    df_merged = reduce(lambda left,right: pd.merge(left, right, on=['storecode','invoice_date'], how='outer'), standardized)
+
+    # Filter to storecodes that exist in transactions if available
+    if 'transactions' in locals() and not transactions.empty:
+        transaction_storecodes = transactions['storecode'].dropna().unique()
+        df_merged = df_merged[df_merged['storecode'].isin(transaction_storecodes)]
+
+    # Fill numeric NaNs with 0
+    numeric_cols = df_merged.select_dtypes(include='number').columns
+    df_merged[numeric_cols] = df_merged[numeric_cols].fillna(0)
+
+    # Ensure invoice_date is datetime
+    df_merged['invoice_date'] = pd.to_datetime(df_merged['invoice_date'])
+
+    # Rename to final schema names (best-effort mapping)
+    df_merged.rename(columns={
+        'TotalMembersPurchased':'totalmemberspurchased',
+        'TotalSales':'totalsales',
+        'new_customercount':'newcustomercount',
+        'repeat_customercount':'repeatcustomercount',
+        'total_transactions':'totaltransactions',
+        'topproduct':'topproduct',
+        'topproductrevenue':'topproductrevenue',
+        'enrolled_customercount':'enrolledcustomercount',
+        'birthday_customer_count':'birthdaycustomercount',
+        'birthday_customer_sales':'birthdaycustomersales',
+        'anniversary_customer_count':'anniversarycustomercount',
+        'anniversary_customer_sales':'anniversarycustomersales',
+        'active_customer_count':'activecustomers',
+        'dormant_customer_count':'dormantcustomers',
+        'low_point_balance_customers':'lowpointbalance',
+        'diamond_enthusiast_count':'diamond_enthusiast_count',
+        'cross_channel_buyer_count':'crosschannelbuyers'
+    }, inplace=True)
+
+    # Ensure required columns exist
+    final_cols = [
+        'region','storecode','invoice_date','totalmemberspurchased','totalsales','totaltransactions',
+        'topproduct','topproductrevenue','enrolledcustomercount','newcustomercount','repeatcustomercount',
+        'birthdaycustomercount','anniversarycustomercount','birthdaycustomersales','anniversarycustomersales',
+        'activecustomers','dormantcustomers','lowpointbalance','crosschannelbuyers','enrolledstorecode'
+    ]
+
+    # Insert region column first
+    df_merged.insert(0, 'region', settings.REGION)
+
+    # Ensure all final cols present
+    for c in final_cols:
+        if c not in df_merged.columns:
+            df_merged[c] = 0 if c not in ['region','storecode','invoice_date','topproduct','enrolledstorecode'] else None
+
+    # Reorder
+    df_merged = df_merged[final_cols]
+
+    return df_merged
+
+# -------------------------
+# FastAPI app + endpoint
+# -------------------------
+app = FastAPI(title="Store Consolidation API")
+
+
+@app.post('/api/consolidate-store-data')
+def consolidate_store_data():
+    """Single API to either fully build or incrementally update the store_consolidated_data table."""
+    try:
+        conn = engine
+        table_name = 'store_consolidated_data'
+        exists = table_exists(conn, table_name)
+
+        if not exists:
+            mode = 'full_rebuild'
+            logger.info("Table not found. Performing full rebuild...")
+            df_final = build_consolidated_dataframe(conn)
+            # write replacing
+            with conn.begin() as c:
+                df_final.to_sql(table_name, c, if_exists='replace', index=False)
+            rows_written = len(df_final)
+        else:
+            mode = 'incremental'
+            latest = get_latest_invoice_date(conn, table_name)
+            logger.info(f"Latest invoice_date in consolidated table: {latest}")
+            if latest is None:
+                # fallback to full rebuild
+                df_final = build_consolidated_dataframe(conn)
+                with conn.begin() as c:
+                    df_final.to_sql(table_name, c, if_exists='replace', index=False)
+                rows_written = len(df_final)
+            else:
+                # incremental - only > latest
+                start_date = latest.strftime('%Y-%m-%d')
+                logger.info(f"Running incremental pipeline for invoice_date > {start_date}")
+                df_new = build_consolidated_dataframe(conn, start_date=start_date)
+                if df_new.empty:
+                    rows_written = 0
+                else:
+                    with conn.begin() as c:
+                        df_new.to_sql(table_name, c, if_exists='append', index=False)
+                    rows_written = len(df_new)
+
+        total_rows = None
+        with engine.connect() as c:
+            total_rows = c.execute(text(f"SELECT COUNT(*) FROM public.\"{table_name}\";" )).scalar()
+
+        return {
+            "status": "success",
+            "mode": mode,
+            "rows_written": rows_written,
+            "total_rows": total_rows,
+            "region": settings.REGION,
+            "channel_filter": list(CHANNEL_WHITELIST)
+        }
+
+    except Exception as e:
+        logger.exception("Error during consolidation")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# -------------------------
+# If run as script
+# -------------------------
+if __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host='0.0.0.0', port=8000)
+
+# -------------------------
+# Additional files to create locally (not included here):
+# .env example:
+# POSTGRES_USER=postgres
+# POSTGRES_PASSWORD=pass
+# POSTGRES_HOST=localhost
+# POSTGRES_PORT=5432
+# POSTGRES_DB=mydb
+# REGION=UAE
+#
+# requirements.txt (example):
+# fastapi
+# uvicorn[standard]
+# sqlalchemy
+# psycopg2-binary
+# pandas
+# python-dotenv
+# pydantic
+#"}
